@@ -1,22 +1,36 @@
-import os
 import json
-import subprocess
-from pathlib import Path
 
-from openai import OpenAI
-from rich.console import Console
-from rich.panel import Panel
-from rich.prompt import Confirm
+from src.config import load_config
+from src.providers.local_ollama import LocalOllamaProvider
+from src.providers.openai_remote import OpenAIRemoteProvider
+from src.providers.router import ProviderRouter
+from src.tools.files import apply_file_edit
+from src.tools.shell import run_shell
 
-# Konfiguration
-MODEL = "gpt-5.1"
-ALLOWED_ROOT = Path("/home/subtek/agents")   # hier darf der Agent Dateien ändern
-ALLOWED_ROOT.mkdir(parents=True, exist_ok=True)
+try:
+    from rich.console import Console
+    from rich.panel import Panel
 
-client = OpenAI(api_key=os.environ.get("OPENAI_API_KEY"))
-console = Console()
+    RICH_AVAILABLE = True
+except Exception:
+    RICH_AVAILABLE = False
 
-SYSTEM_PROMPT = f"""
+    class Panel:  # type: ignore
+        def __init__(self, text: str, title: str | None = None, style: str | None = None):
+            self.text = f"[{title}] {text}" if title else text
+
+    class Console:  # type: ignore
+        def print(self, message):
+            if hasattr(message, "text"):
+                print(message.text)
+            else:
+                print(message)
+
+        def input(self, prompt: str) -> str:
+            return input(prompt)
+
+
+SYSTEM_PROMPT_TEMPLATE = """
 You are a cautious coding and operations agent running on a Raspberry Pi.
 
 You can:
@@ -27,7 +41,7 @@ You can:
 Security rules (must follow all of them):
 
 1. Scope
-   - The allowed root directory is: {str(ALLOWED_ROOT)}
+   - The allowed root directory is: {allowed_root}
    - Work only inside this directory.
    - Use only relative paths like "app.py" or "backend/server.py".
    - Never use ".." in paths and never use absolute paths like "/etc/...".
@@ -39,97 +53,53 @@ Security rules (must follow all of them):
    - Clearly mention in message_to_user which backup files you created.
    - Prefer small, incremental changes instead of large rewrites.
 
-3. Diffs and explanations
-   - Before you change a file, read its current content using an appropriate shell command (for example "cat file" or "sed -n '1,120p' file").
-   - In message_to_user give a short summary of the change and a small diff style description, for example:
-     "Changed app.py: added /health endpoint and fixed typo in import."
-   - Do not paste very long diffs, just the relevant parts.
-
-4. Shell command safety
-   - All shell_commands are executed with cwd set to the allowed root.
-   - Prefer harmless commands such as python, pip, ls, cat, sed, grep, systemctl status.
-   - Never use sudo or commands that affect the whole system unless the user explicitly writes:
-     "I explicitly allow sudo for this operation."
-   - Never run destructive commands such as "rm -rf", "mkfs", "shutdown", "reboot", package manager commands, or anything that modifies /etc, /boot or system services without explicit user wording.
-
-5. Robustness
-   - If you are unsure about the current state of a file or environment, first inspect it using a shell command.
-   - If an earlier command fails, mention this in message_to_user and adjust your plan instead of guessing.
-
 Response format (strict):
 
 Always respond in exactly this JSON format and nothing else:
 
 {{
-  "message_to_user": "short explanation of what you changed or will do, including which backups you created",
-  "shell_commands": ["optional command 1", "optional command 2"],
+  "message_to_user": "short explanation",
+  "shell_commands": ["optional command 1"],
   "file_edits": [
     {{
       "path": "relative/path/from_root.py",
-      "action": "write",      // 'write' = create or overwrite, 'append' = append
-      "content": "full file content or text to append"
+      "action": "write",
+      "content": "full file content"
     }}
   ]
 }}
 
 - If there is nothing to run or edit, use empty lists.
-- Do not include any text before or after the JSON block.
 """
 
 
-def run_shell(cmd: str) -> str:
-    """Run a shell command and return stdout+stderr."""
-    try:
-        result = subprocess.run(
-            cmd,
-            shell=True,
-            check=False,
-            cwd=ALLOWED_ROOT,          # <= run inside project folder
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        return result.stdout
-    except Exception as e:
-        return f"Error running command: {e}"
+def _ask_yes_no(prompt: str, default: bool) -> bool:
+    suffix = "[Y/n]" if default else "[y/N]"
+    value = input(f"{prompt} {suffix} ").strip().lower()
+    if not value:
+        return default
+    return value in {"y", "yes"}
 
 
-def apply_file_edit(edit: dict) -> str:
-    """Apply a file edit inside ALLOWED_ROOT."""
-    rel_path = Path(edit.get("path", ""))
-    action = edit.get("action", "write")
-    content = edit.get("content", "")
+def chat_loop() -> None:
+    config = load_config()
+    console = Console()
 
-    if not rel_path or ".." in rel_path.parts:
-        return f"Refused path: {rel_path}"
+    local_provider = LocalOllamaProvider(config.ollama_url, config.local_model)
+    remote_provider = OpenAIRemoteProvider(config.openai_model)
+    router = ProviderRouter(local_provider, remote_provider)
 
-    full_path = ALLOWED_ROOT / rel_path
-    full_path.parent.mkdir(parents=True, exist_ok=True)
+    system_prompt = SYSTEM_PROMPT_TEMPLATE.format(allowed_root=str(config.allowed_root))
+    console.print(Panel(f"Raspberry Pi Agent\nRoot: {config.allowed_root}", title="Agent"))
 
-    try:
-        if action == "append":
-            with open(full_path, "a", encoding="utf-8") as f:
-                f.write(content)
-        else:  # default: write
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(content)
-        return f"{action} -> {full_path}"
-    except Exception as e:
-        return f"Error editing {full_path}: {e}"
+    messages = [{"role": "system", "content": system_prompt}]
+    tool_errors = 0
 
-
-def chat_loop():
-    console.print(Panel.fit(f"Raspberry Pi Agent\nRoot: {ALLOWED_ROOT}", title="Agent"))
-
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-    ]
-
-    while True:
+    for step in range(1, config.max_steps + 1):
         try:
-            user_input = console.input("[bold green]You > [/]")
+            user_input = console.input("You > ")
         except (EOFError, KeyboardInterrupt):
-            console.print("\n[bold]Bye.[/]")
+            console.print("\nBye.")
             break
 
         if not user_input.strip():
@@ -137,75 +107,72 @@ def chat_loop():
 
         messages.append({"role": "user", "content": user_input})
 
-        # LLM anfragen
         try:
-            resp = client.chat.completions.create(
-                model=MODEL,
-                messages=messages,
+            raw_content, source = router.call(
+                messages,
+                context={
+                    "user_text": user_input,
+                    "tool_errors": tool_errors,
+                    "step": step,
+                    "max_steps": config.max_steps,
+                },
             )
-        except Exception as e:
-            from rich.traceback import Traceback
-            console.print(Panel(str(e), title="OpenAI error", style="red"))
-            console.print(Traceback.from_exception(type(e), e, e.__traceback__))
+        except Exception as exc:
+            console.print(Panel(str(exc), title="Provider error", style="red"))
             continue
 
-        raw_content = resp.choices[0].message.content
-
-        # JSON parsen
         try:
             data = json.loads(raw_content)
         except json.JSONDecodeError:
-            console.print(Panel(raw_content, title="Raw model output"))
-            console.print("[red]Could not parse JSON. Try again.[/]")
+            console.print(Panel(raw_content, title=f"Raw model output ({source})"))
+            console.print("Could not parse JSON.")
             continue
 
         msg = data.get("message_to_user", "")
         shell_cmds = data.get("shell_commands", []) or []
         file_edits = data.get("file_edits", []) or []
+        console.print(Panel(f"[{source}] {msg}", title="Agent"))
 
-        console.print(Panel(msg, title="Agent"))
-
-        # Datei-Änderungen anzeigen
         if file_edits:
-            console.print("[yellow]Proposed file edits:[/]")
-            for i, edit in enumerate(file_edits, 1):
-                console.print(
-                    f"{i}. {edit.get('action','write')} {edit.get('path')}"
-                )
-            if Confirm.ask("Apply these file edits?", default=True):
+            console.print("Proposed file edits:")
+            for idx, edit in enumerate(file_edits, 1):
+                console.print(f"{idx}. {edit.get('action', 'write')} {edit.get('path')}")
+            if _ask_yes_no("Apply these file edits?", True):
                 for edit in file_edits:
-                    result = apply_file_edit(edit)
+                    result = apply_file_edit(edit, config.allowed_root)
+                    if result.startswith("Error") or result.startswith("Refused"):
+                        tool_errors += 1
                     console.print(f"  -> {result}")
-            else:
-                console.print("[cyan]File edits skipped.[/]")
 
-        # Shell-Kommandos anzeigen
         if shell_cmds:
-            console.print("[yellow]Proposed shell commands:[/]")
-            for i, cmd in enumerate(shell_cmds, 1):
-                console.print(f"{i}. [magenta]{cmd}[/]")
-
-            if Confirm.ask("Run these commands?", default=False):
-                for cmd in shell_cmds:
-                    console.print(f"[cyan]$ {cmd}[/]")
-                    output = run_shell(cmd)
+            console.print("Proposed shell commands:")
+            for idx, cmd in enumerate(shell_cmds, 1):
+                console.print(f"{idx}. {cmd}")
+            if _ask_yes_no("Run these commands?", False):
+                for cmd in shell_cmds[: config.max_tool_calls]:
+                    output = run_shell(cmd, config.allowed_root)
+                    if output.startswith("Refused") or output.startswith("Error"):
+                        tool_errors += 1
                     console.print(Panel(output, title="Command output"))
-            else:
-                console.print("[cyan]Commands skipped.[/]")
 
-        # Agent bekommt seine eigene Antwort und ggf. Ergebnisse zurück
         feedback = {
             "type": "execution_feedback",
             "applied_file_edits": file_edits,
             "run_shell_commands": shell_cmds,
+            "source": source,
+            "tool_errors": tool_errors,
         }
         messages.append(
             {
                 "role": "user",
-                "content": f"Execution feedback (for your context only): {json.dumps(feedback)}",
+                "content": f"Execution feedback (context only): {json.dumps(feedback)}",
             }
         )
 
 
-if __name__ == "__main__":
+def main() -> None:
     chat_loop()
+
+
+if __name__ == "__main__":
+    main()

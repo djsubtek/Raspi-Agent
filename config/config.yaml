@@ -1,0 +1,6 @@
+ALLOWED_ROOT: /tmp/raspi-agent-workspace
+OLLAMA_URL: http://127.0.0.1:11434/api/chat
+LOCAL_MODEL: llama3.1
+OPENAI_MODEL: gpt-5.1
+MAX_STEPS: 12
+MAX_TOOL_CALLS: 8
